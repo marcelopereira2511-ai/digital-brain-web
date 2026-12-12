@@ -1,0 +1,31 @@
+BEGIN;
+SELECT set_config('request.jwt.claim.sub','2aedebf2-9944-4254-ab06-33016c3d0575',true);
+SELECT set_config('request.jwt.claims','{"aal":"aal2"}',true);
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE f uuid; a uuid; b uuid; n int;
+BEGIN
+ INSERT INTO public.projects(title) VALUES('QA action regression rollback') RETURNING id INTO f;
+ BEGIN INSERT INTO public.pending_actions(project_id,title) VALUES(f,'Manual is forbidden'); RAISE EXCEPTION 'manual INSERT allowed'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ INSERT INTO public.whatsapp_log(project_id,sender,message,sent_at,title) VALUES(f,'QA','first',now(),'First message');
+ SELECT id INTO a FROM public.pending_actions WHERE project_id=f;
+ UPDATE public.pending_actions SET status='in_progress' WHERE id=a;
+ UPDATE public.pending_actions SET status='done' WHERE id=a;
+ INSERT INTO public.whatsapp_log(project_id,sender,message,sent_at,title) VALUES(f,'QA','second',now(),'Second message');
+ SELECT id INTO b FROM public.pending_actions WHERE project_id=f AND status='pending';
+ IF a=b OR (SELECT status FROM public.pending_actions WHERE id=a)<>'done' THEN RAISE EXCEPTION 'trigger did not preserve done'; END IF;
+ BEGIN UPDATE public.pending_actions SET status='pending' WHERE id=a; RAISE EXCEPTION 'conflicting reopen allowed'; EXCEPTION WHEN unique_violation THEN NULL; END;
+ UPDATE public.pending_actions SET status='in_progress' WHERE id=b;
+ BEGIN UPDATE public.pending_actions SET status='pending' WHERE id=a; RAISE EXCEPTION 'conflicting in-progress reopen allowed'; EXCEPTION WHEN unique_violation THEN NULL; END;
+ UPDATE public.pending_actions SET status='done' WHERE id=b;
+ UPDATE public.pending_actions SET status='pending' WHERE id=a;
+ IF (SELECT count(*) FROM public.pending_actions WHERE project_id=f AND status IN ('pending','in_progress'))<>1 THEN RAISE EXCEPTION 'reopen failed'; END IF;
+ UPDATE public.pending_actions SET status='in_progress' WHERE id=a AND updated_at='2000-01-01T00:00Z'; GET DIAGNOSTICS n=ROW_COUNT;
+ IF n<>0 THEN RAISE EXCEPTION 'stale version allowed'; END IF;
+ BEGIN UPDATE public.pending_actions SET title='forbidden' WHERE id=a; RAISE EXCEPTION 'title writable'; EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ PERFORM set_config('request.jwt.claim.sub','00000000-0000-4000-8000-000000000001',true);
+ UPDATE public.pending_actions SET status='done' WHERE id=a; GET DIAGNOSTICS n=ROW_COUNT;
+ IF n<>0 OR EXISTS(SELECT FROM public.pending_actions WHERE project_id=f) THEN RAISE EXCEPTION 'cross-owner access'; END IF;
+END $$;
+ROLLBACK;
+SELECT 'PASS: trigger-only creation, transitions, pending/in-progress reopen conflicts, successful reopen, stale version and cross-owner denial' AS result;
